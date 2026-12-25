@@ -1,11 +1,56 @@
-// URL sanitization + SSRF-safe hostname validation.
+// URL sanitization + SSRF-safe destination checks.
 //
-// `validate` returns true iff the URL points at a public internet endpoint:
-//   - protocol is http: or https:
-//   - hostname is not a loopback, link-local, private, broadcast, or reserved IP
-//   - hostname is not localhost or a .local mDNS name
+// `validate` inspects the URL text. It returns true iff:
+//   - the protocol is http: or https:, on port 80 or 443
+//   - the hostname is not a loopback, link-local, private, broadcast, or reserved IP
+//   - the hostname is not localhost or a .local mDNS name
+//
+// `guardedLookup` covers what the text cannot show: where a hostname resolves to.
 
-import dns from 'node:dns/promises'
+import dns from 'node:dns'
+import { BlockList, isIP } from 'node:net'
+import { networkInterfaces } from 'node:os'
+
+// `URL` drops a scheme's default port, so this also covers https://host:443.
+const ALLOWED_PORTS = new Set(['', '80', '443'])
+
+const NOT_PUBLIC = new BlockList()
+
+for(let [address, prefix] of [
+	['0.0.0.0', 8],
+	['10.0.0.0', 8],
+	['100.64.0.0', 10],      // CGNAT (RFC 6598)
+	['127.0.0.0', 8],        // loopback
+	['169.254.0.0', 16],     // link-local (cloud metadata!)
+	['172.16.0.0', 12],
+	['192.0.0.0', 24],
+	['192.0.2.0', 24],       // documentation
+	['192.88.99.0', 24],     // 6to4 relay
+	['192.168.0.0', 16],
+	['198.18.0.0', 15],      // benchmarking
+	['198.51.100.0', 24],    // documentation
+	['203.0.113.0', 24],     // documentation
+	['224.0.0.0', 3]         // multicast + reserved
+])
+	NOT_PUBLIC.addSubnet(address, prefix, 'ipv4')
+
+// IPv4-mapped ::ffff:0:0/96 must NOT be listed here: BlockList matches IPv4 addresses
+// against it, so it would refuse all of IPv4. isPublicAddress handles that form.
+for(let [address, prefix] of [
+	['::', 96],              // ::, ::1 and IPv4-compatible ::a.b.c.d
+	['::ffff:0:0:0', 96],    // IPv4-translated
+	['64:ff9b::', 96],       // NAT64 (embeds IPv4 dest)
+	['64:ff9b:1::', 48],     // local-use NAT64
+	['100::', 64],           // discard
+	['2001::', 23],          // Teredo and other special-purpose
+	['2001:db8::', 32],      // documentation
+	['2002::', 16],          // 6to4 (embeds IPv4 dest)
+	['fc00::', 7],           // unique local
+	['fe80::', 10],          // link-local
+	['fec0::', 10],          // site-local
+	['ff00::', 8]            // multicast
+])
+	NOT_PUBLIC.addSubnet(address, prefix, 'ipv6')
 
 export function sanitize(url){
 	if(typeof url !== 'string')
@@ -30,7 +75,11 @@ export function validate(url){
 	if(parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
 		return false
 
-	let hostname = parsed.hostname.toLowerCase()
+	// Any other port is how an attacker-supplied URL finds an unpublished listener.
+	if(!ALLOWED_PORTS.has(parsed.port))
+		return false
+
+	let hostname = stripBrackets(parsed.hostname.toLowerCase())
 
 	if(hostname === ''
 		|| hostname === 'localhost'
@@ -39,103 +88,73 @@ export function validate(url){
 		|| hostname.endsWith('.internal'))
 		return false
 
-	if(isIPv4Literal(hostname)){
-		return !isPrivateIPv4(hostname)
-	}
-
-	if(isIPv6Literal(parsed.hostname)){
-		return !isPrivateIPv6(parsed.hostname)
-	}
-
-	if(/^[\d.]+$/.test(hostname))
-		return false
+	if(isIP(hostname))
+		return isPublicAddress(hostname)
 
 	return true
 }
 
-// Resolve `hostname` and return true only if EVERY resolved address is public.
-// `validate()` above only inspects the textual host, so a normal hostname whose
-// DNS A/AAAA record points at a private/loopback/metadata IP would pass it — the
-// classic DNS-rebinding SSRF. This closes that gap by checking the resolved IPs.
-// NOTE: undici resolves DNS again independently when it connects, so a tiny
-// TOCTOU window remains; eliminating it entirely would require a custom dispatcher
-// that pins the connection to the vetted IP.
-export async function isHostPublic(hostname){
-	if(!hostname)
-		return false
+// True only for a public unicast address that is not one of this machine's own.
+// Anything that is not an IP address is not public.
+export function isPublicAddress(address){
+	let bare = stripBrackets(address).split('%')[0]
+	let family = isIP(bare)
 
-	if(isIPv4Literal(hostname))
-		return !isPrivateIPv4(hostname)
+	if(family === 4)
+		return !NOT_PUBLIC.check(bare, 'ipv4') && !isOwnAddress(bare)
 
-	if(isIPv6Literal(hostname))
-		return !isPrivateIPv6(hostname)
+	if(family === 6){
+		// The URL parser yields one canonical spelling, so 0:0:0:0:0:ffff:7f00:1 is
+		// recognised as ::ffff:7f00:1.
+		let canonical = stripBrackets(new URL(`http://[${bare}]/`).hostname)
 
-	let addresses
+		// IPv4-mapped: legitimate use is rare and it is a known way around IPv4 filters.
+		if(canonical.startsWith('::ffff:'))
+			return false
+
+		return !NOT_PUBLIC.check(canonical, 'ipv6') && !isOwnAddress(canonical)
+	}
+
+	return false
+}
+
+// A socket `lookup` that refuses a hostname unless EVERY address it resolves to is
+// public. It runs as part of connecting, and the socket uses the addresses returned
+// here, so there is no second DNS answer that could differ from the checked one
+// (DNS rebinding).
+export function guardedLookup(hostname, options, callback){
+	dns.lookup(hostname, { ...options, all: true }, (error, addresses) => {
+		if(error)
+			return callback(error)
+
+		let blocked = addresses.find(({ address }) => !isPublicAddress(address))
+
+		if(blocked || addresses.length === 0)
+			return callback(
+				new Error(`refused to connect to ${hostname}: resolves to ${blocked?.address ?? 'no address'}, which is not public`)
+			)
+
+		if(options.all)
+			callback(null, addresses)
+		else
+			callback(null, addresses[0].address, addresses[0].family)
+	})
+}
+
+function stripBrackets(host){
+	return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
+}
+
+function isOwnAddress(address){
+	let interfaces
 	try{
-		addresses = await dns.lookup(hostname, { all: true, verbatim: true })
+		interfaces = networkInterfaces()
 	}catch{
+		// Unreadable inside some sandboxes (e.g. systemd RestrictAddressFamilies).
 		return false
 	}
 
-	if(!addresses.length)
-		return false
-
-	for(let { address, family } of addresses){
-		if(family === 4 && isPrivateIPv4(address))
-			return false
-		if(family === 6 && isPrivateIPv6(address))
-			return false
-	}
-
-	return true
-}
-
-function isIPv4Literal(host){
-	return /^(\d{1,3}\.){3}\d{1,3}$/.test(host)
-}
-
-function isIPv6Literal(host){
-	if(!host) return false
-	let h = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
-	return h.includes(':') && /^[0-9a-fA-F:.]+$/.test(h)
-}
-
-function ipv4Octets(host){
-	let parts = host.split('.').map(s => parseInt(s, 10))
-	if(parts.length !== 4) return null
-	for(let p of parts) if(!(p >= 0 && p <= 255)) return null
-	return parts
-}
-
-function isPrivateIPv4(host){
-	let octets = ipv4Octets(host)
-	if(!octets) return true
-	let [a, b] = octets
-	if(a === 0) return true                       // 0.0.0.0/8
-	if(a === 10) return true                      // 10.0.0.0/8
-	if(a === 127) return true                     // 127.0.0.0/8 loopback
-	if(a === 169 && b === 254) return true        // 169.254.0.0/16 link-local (AWS metadata!)
-	if(a === 100 && b >= 64 && b <= 127) return true // 100.64.0.0/10 CGNAT (RFC 6598)
-	if(a === 172 && b >= 16 && b <= 31) return true  // 172.16.0.0/12
-	if(a === 192 && b === 168) return true        // 192.168.0.0/16
-	if(a === 192 && b === 0 && octets[2] === 0) return true // 192.0.0.0/24 (assigned)
-	if(a === 198 && (b === 18 || b === 19)) return true     // 198.18.0.0/15 benchmarking
-	if(a >= 224) return true                      // multicast + reserved
-	return false
-}
-
-function isPrivateIPv6(host){
-	let h = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
-	let lower = h.toLowerCase()
-	if(lower === '::' || lower === '::1') return true
-	// IPv4-mapped IPv6 (::ffff:0:0/96) — block the entire range; legitimate use is rare
-	// and attackers leverage this to bypass IPv4 filters. Spec form: ::ffff:a.b.c.d, normalized: ::ffff:hex:hex.
-	if(lower.startsWith('::ffff:')) return true
-	if(lower.startsWith('64:ff9b:')) return true                       // NAT64 (embeds IPv4 dest)
-	if(lower.startsWith('2002:')) return true                          // 6to4 (embeds IPv4 dest)
-	if(lower.startsWith('fc') || lower.startsWith('fd')) return true   // unique local
-	if(lower.startsWith('fe8') || lower.startsWith('fe9')
-		|| lower.startsWith('fea') || lower.startsWith('feb')) return true // link-local
-	if(lower.startsWith('ff')) return true                              // multicast
-	return false
+	return Object.values(interfaces)
+		.flat()
+		.some(entry => entry.address.split('%')[0] === address)
 }

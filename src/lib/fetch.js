@@ -1,5 +1,9 @@
+import http from 'node:http'
+import https from 'node:https'
+import zlib from 'node:zlib'
+import { pipeline, Readable } from 'node:stream'
 import { RateLimiter } from 'limiter'
-import { sanitize, validate as validateURL, isHostPublic } from './url.js'
+import { sanitize, validate as validateURL, guardedLookup } from './url.js'
 
 const DEFAULT_MAX_BYTES = {
 	json: 5 * 1024 * 1024,        // 5 MiB
@@ -9,7 +13,20 @@ const DEFAULT_MAX_BYTES = {
 
 const DEFAULT_MAX_REDIRECTS = 5
 
-export function createFetch({ baseUrl, headers, ratelimit, timeout = 45, maxBytes, validateUrls = false } = {}){
+// Private to guardedRequest: a reused socket skips the lookup, so these pools must only
+// ever hold connections that guardedLookup approved. `timeout` closes idle ones.
+const guardedAgents = {
+	http: new http.Agent({ keepAlive: true, timeout: 4000 }),
+	https: new https.Agent({ keepAlive: true, timeout: 4000 })
+}
+
+// Statuses a Response must carry without a body.
+const NULL_BODY_STATUSES = new Set([204, 205, 304])
+
+// Set `validateUrls` whenever a third party chooses the URL. Each hop is then checked
+// and sent through `guardedRequest`, which only connects to public addresses.
+// `request` exists so tests can replace that transport.
+export function createFetch({ baseUrl, headers, ratelimit, timeout = 45, maxBytes, validateUrls = false, request = guardedRequest } = {}){
 	let limiter = ratelimit
 		? new RateLimiter({
 			tokensPerInterval: ratelimit,
@@ -37,7 +54,7 @@ export function createFetch({ baseUrl, headers, ratelimit, timeout = 45, maxByte
 					...headers,
 					...options.headers
 				},
-				validateUrls,
+				send: validateUrls ? checked(request) : fetch,
 				maxRedirects: options.maxRedirects ?? DEFAULT_MAX_REDIRECTS,
 				redirect: options.redirect
 			})
@@ -76,20 +93,19 @@ export function createFetch({ baseUrl, headers, ratelimit, timeout = 45, maxByte
 	}
 }
 
-async function fetchWithSafeRedirects({ url, signal, headers, validateUrls, maxRedirects, redirect }){
+async function fetchWithSafeRedirects({ url, signal, headers, send, maxRedirects, redirect }){
 	if(redirect === 'follow' || redirect === undefined){
 		let current = url
 		for(let i=0; i<=maxRedirects; i++){
-			if(validateUrls)
-				await assertSafeUrl(current)
-
-			let res = await fetch(current, {
+			let res = await send(current, {
 				signal,
 				headers,
 				redirect: 'manual'
 			})
 
 			if(res.status >= 300 && res.status < 400 && res.headers.get('location')){
+				// Unread bodies keep their socket open.
+				await res.body?.cancel().catch(() => {})
 				current = new URL(res.headers.get('location'), current).toString()
 				continue
 			}
@@ -99,27 +115,82 @@ async function fetchWithSafeRedirects({ url, signal, headers, validateUrls, maxR
 		throw new Error(`exceeded ${maxRedirects} redirects`)
 	}
 
-	if(validateUrls)
-		await assertSafeUrl(url)
-
-	return await fetch(url, { signal, headers, redirect: redirect || 'manual' })
+	return await send(url, { signal, headers, redirect: redirect || 'manual' })
 }
 
-// Reject URLs that are textually unsafe OR whose hostname resolves to a private
-// address (DNS-rebinding SSRF). Runs before every fetch hop when validateUrls.
-async function assertSafeUrl(u){
-	if(!validateURL(u))
-		throw new Error(`refused to fetch unsafe URL: ${u}`)
+// Refuse textually unsafe URLs (including IP literals, which never reach a DNS lookup)
+// before anything is sent.
+function checked(request){
+	return async (url, options) => {
+		if(!validateURL(url))
+			throw new Error(`refused to fetch unsafe URL: ${url}`)
 
-	let hostname
-	try{
-		hostname = new URL(u).hostname
-	}catch{
-		throw new Error(`refused to fetch unparseable URL: ${u}`)
+		return await request(url, options)
+	}
+}
+
+// One GET answered as a fetch `Response`, never following a redirect. Global fetch()
+// does its own DNS lookup that cannot be hooked without adding undici as a dependency,
+// so this uses node's http client, whose `lookup` decides what the socket connects to.
+// `lookup` is a parameter so tests can reach a loopback server.
+export function guardedRequest(url, { headers, signal, lookup = guardedLookup } = {}){
+	return new Promise((resolve, reject) => {
+		let secure = new URL(url).protocol === 'https:'
+		let req = (secure ? https : http).get(
+			url,
+			{
+				headers: { accept: '*/*', 'accept-encoding': 'gzip, deflate, br', ...headers },
+				signal,
+				lookup,
+				agent: secure ? guardedAgents.https : guardedAgents.http
+			},
+			incoming => {
+				// Anything thrown in this callback would be an uncaught exception, and the
+				// remote server controls the status line and headers.
+				try{
+					resolve(toResponse(incoming))
+				}catch(error){
+					incoming.destroy()
+					reject(error)
+				}
+			}
+		)
+
+		req.on('error', reject)
+		// E.g. a 101 upgrade reply: closes with neither a response nor an error.
+		req.on('close', () => reject(new Error(`connection closed without a response: ${url}`)))
+	})
+}
+
+function toResponse(incoming){
+	let headers = new Headers()
+
+	for(let i=0; i<incoming.rawHeaders.length; i+=2)
+		headers.append(incoming.rawHeaders[i], incoming.rawHeaders[i + 1])
+
+	if(NULL_BODY_STATUSES.has(incoming.statusCode)){
+		incoming.resume()
+		return new Response(null, { status: incoming.statusCode, headers })
 	}
 
-	if(!(await isHostPublic(hostname)))
-		throw new Error(`refused to fetch URL resolving to a private address: ${u}`)
+	return new Response(
+		Readable.toWeb(decompress(incoming, headers.get('content-encoding'))),
+		{ status: incoming.statusCode, headers }
+	)
+}
+
+function decompress(incoming, encoding){
+	let decoder = {
+		'gzip': zlib.createGunzip,
+		'x-gzip': zlib.createGunzip,
+		'deflate': zlib.createInflate,
+		'br': zlib.createBrotliDecompress
+	}[encoding?.trim().toLowerCase()]
+
+	// Errors surface to whoever reads the returned stream.
+	return decoder
+		? pipeline(incoming, decoder(), () => {})
+		: incoming
 }
 
 function tooLarge(){
